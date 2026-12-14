@@ -6,6 +6,7 @@ import requests
 import traceback
 import signal
 import asyncio
+from functools import partial
 
 import loki_sn_bot_config as config
 
@@ -36,24 +37,75 @@ tg, dc, loop = None, None, None
 
 
 
-def notify(sn, msg, is_update=True):
-    """Notify based on Telegram/Discord status.  Returns true if at least one notification went out.
-    is_update controls whether this is a status update, in which case extra info (a link to
-    oxen.observer) is added; True by default, should be false for boring notifications like rewards"""
+# Below the shortest message length limit of the networks the bot sends to.
+MAX_BATCH_LENGTH = 2000
+
+pending_notifications = {}  # uid: [(sn, msg, is_update, on_sent), ...]
+
+def notify(sn, msg, is_update=True, on_sent=None):
+    """Queues a notification to the owner of `sn`; flush_notifications() sends it, combined with any
+    others queued for the same user.  `on_sent` is called once it has gone out on at least one
+    network.  is_update controls whether this is a status update, in which case extra info (a link
+    to oxen.observer) is added when it is sent on its own; True by default, should be false for
+    boring notifications like rewards"""
+    pending_notifications.setdefault(sn['uid'], []).append((sn, msg, is_update, on_sent))
+
+
+def deliver(sn, msg, tg_extra, dc_extra):
+    """Sends a message on every network the owner of `sn` uses.  Returns true if at least one went
+    out."""
     global tg, dc, loop
 
     tgid, dcid = sn['telegram_id'], sn['discord_id']
     good = 0
     if tgid:
-        extra = tg.sn_update_extra(sn) if is_update else {}
-        if asyncio.run_coroutine_threadsafe(tg.try_message(tgid, msg, **extra), loop).result():
+        if asyncio.run_coroutine_threadsafe(tg.try_message(tgid, msg, **tg_extra), loop).result():
             good += 1
     if dcid:
-        extra = dc.sn_update_extra(sn) if is_update else {}
-        if asyncio.run_coroutine_threadsafe(dc.try_message(dcid, msg, **extra), loop).result():
+        if asyncio.run_coroutine_threadsafe(dc.try_message(dcid, msg, **dc_extra), loop).result():
             good += 1
 
     return good > 0
+
+
+def batches(notes):
+    """Splits one user's queued notifications into runs short enough to send as one message."""
+    batch, length = [], 0
+    for note in notes:
+        size = len(note[1]) + 2
+        if batch and length + size > MAX_BATCH_LENGTH:
+            yield batch
+            batch, length = [], 0
+        batch.append(note)
+        length += size
+    if batch:
+        yield batch
+
+
+def flush_notifications():
+    """Sends everything notify() queued, one message per user (more only past MAX_BATCH_LENGTH):
+    Telegram throttles a bot to about one message per second per chat, so an operator with many
+    nodes changing at once (e.g. all upgraded) would otherwise hit flood control."""
+    global tg, dc
+    try:
+        for notes in pending_notifications.values():
+            for batch in batches(notes):
+                sn, msg, is_update, _ = batch[0]
+                if len(batch) == 1 and is_update:
+                    tg_extra = tg.sn_update_extra(sn)
+                    dc_extra = dc.sn_update_extra(sn) if dc else {}
+                elif len(batch) == 1:
+                    tg_extra, dc_extra = {}, {}
+                else:
+                    msg = '\n\n'.join(note[1] for note in batch)
+                    tg_extra = tg.batch_update_extra()
+                    dc_extra = {}
+                if deliver(sn, msg, tg_extra, dc_extra):
+                    for note in batch:
+                        if note[3]:
+                            note[3]()
+    finally:
+        pending_notifications.clear()
 
 
 time_to_die = False
@@ -151,8 +203,8 @@ def loki_updater():
                         dereg_msg = ('📅 Service node _{}_ reached the end of its registration period and is no longer registered on the network.'.format(name)
                                 if pubkey in expected_dereg_height and 0 < expected_dereg_height[pubkey] <= netheight else
                                 '🛑 *UNEXPECTED DEREGISTRATION!* Service node _{}_ is no longer registered on the network! 😦'.format(name))
-                        if notify(sn, prefix + dereg_msg):
-                            sn.update(active=False, notified_dereg=True, complete=False, last_contributions=0, expiry_notified=None)
+                        notify(sn, prefix + dereg_msg, on_sent=partial(sn.update,
+                            active=False, notified_dereg=True, complete=False, last_contributions=0, expiry_notified=None))
                     elif sn['active']:
                         sn.update(active=False)
 
@@ -170,22 +222,21 @@ def loki_updater():
                             decomm_msg += '  It has {} to start sending uptime proofs again or else it will be deregistered!'.format(sn.format_decomm_credit())
                         else:
                             decomm_msg += '  It has *no* uptime credit left; *deregistration* is imminent!'
-                        if notify(sn, prefix+decomm_msg):
-                            sn.update(notified_decomm=now)
+                        notify(sn, prefix+decomm_msg, on_sent=partial(sn.update, notified_decomm=now))
                 elif sn['notified_decomm'] and sn.active_on_network():
-                    if notify(sn, prefix+'😌 Service node _{}_ has been recommissioned and is now active on the network again! 💚'.format(name)):
-                        sn.update(notified_decomm=None)
+                    notify(sn, prefix+'😌 Service node _{}_ has been recommissioned and is now active on the network again! 💚'.format(name),
+                            on_sent=partial(sn.update, notified_decomm=None))
 
 
                 proof_age = sn.proof_age()
                 if proof_age is not None:
                     if proof_age >= PROOF_AGE_WARNING:
                         if not sn['notified_age'] or proof_age - sn['notified_age'] > PROOF_AGE_REPEAT:
-                            if notify(sn, prefix+'⚠ *WARNING:* Service node _{}_ last uptime proof is *{}*'.format(name, sn.format_proof_age())):
-                                sn.update(notified_age=proof_age)
+                            notify(sn, prefix+'⚠ *WARNING:* Service node _{}_ last uptime proof is *{}*'.format(name, sn.format_proof_age()),
+                                    on_sent=partial(sn.update, notified_age=proof_age))
                     elif sn['notified_age']:
-                        if notify(sn, prefix+'😌 Service node _{}_ last uptime proof received (now *{}*)'.format(name, sn.format_proof_age())):
-                            sn.update(notified_age=None)
+                        notify(sn, prefix+'😌 Service node _{}_ last uptime proof received (now *{}*)'.format(name, sn.format_proof_age()),
+                                on_sent=partial(sn.update, notified_age=None))
 
 
                 lokinet_unreachable = sn.lokinet_unreachable()
@@ -200,11 +251,11 @@ def loki_updater():
                                 if ss_unreachable else '')
                         sr_msg = ('\n⛔ Session Router has been unreachable for {}'.format(util.friendly_time(int(time.time()) - sr_unreachable))
                                 if sr_unreachable else '')
-                        if notify(sn, prefix+f'⚠ *WARNING:* Service node _{name}_ is unreachable:{lokinet_msg}{ss_msg}{sr_msg}'):
-                            sn.update(notified_unreachable=int(time.time()))
+                        notify(sn, prefix+f'⚠ *WARNING:* Service node _{name}_ is unreachable:{lokinet_msg}{ss_msg}{sr_msg}',
+                                on_sent=partial(sn.update, notified_unreachable=int(time.time())))
                 elif sn['notified_unreachable']:
-                    if notify(sn, prefix+'😌 Service node _{}_ services are now reachable'.format(name)):
-                        sn.update(notified_unreachable=None)
+                    notify(sn, prefix+'😌 Service node _{}_ services are now reachable'.format(name),
+                            on_sent=partial(sn.update, notified_unreachable=None))
 
 
                 just_completed = False
@@ -214,13 +265,13 @@ def loki_updater():
                         msg_part_a = ('{} Service node _{}_ is awaiting contributions.' if not sn['last_contributions'] else
                                 '{} Service node _{}_ received a contribution.').format(sn.moon_symbol(pct), name)
 
-                        if notify(sn, prefix + msg_part_a + '  Total contributions: _{:.9f}_ (_{:.1f}%_ of required _{:.9f}_).  Additional contribution required: _{:.9f}_.'.format(
-                                sn.state('total_contributed')*1e-9, pct, sn.state('staking_requirement')*1e-9, (sn.state('staking_requirement') - sn.state('total_contributed'))*1e-9)):
-                            sn.update(last_contributions=sn.state('total_contributed'))
+                        notify(sn, prefix + msg_part_a + '  Total contributions: _{:.9f}_ (_{:.1f}%_ of required _{:.9f}_).  Additional contribution required: _{:.9f}_.'.format(
+                                sn.state('total_contributed')*1e-9, pct, sn.state('staking_requirement')*1e-9, (sn.state('staking_requirement') - sn.state('total_contributed'))*1e-9),
+                                on_sent=partial(sn.update, last_contributions=sn.state('total_contributed')))
 
                     if sn.state('total_contributed') >= sn.state('staking_requirement'):
-                        if notify(sn, prefix+'💚 Service node _{}_ is now fully staked and active!'.format(name)):
-                            sn.update(complete=True)
+                        notify(sn, prefix+'💚 Service node _{}_ is now fully staked and active!'.format(name),
+                                on_sent=partial(sn.update, complete=True))
                         just_completed = True
 
 
@@ -231,23 +282,22 @@ def loki_updater():
                         if sn['requested_unlock_height'] is not None or sn['unlock_notified']:
                             sn.update(requested_unlock_height=None, unlock_notified=False)
                     elif not sn['unlock_notified']:
-                        if notify(sn, prefix+'📆 💔 Service node _{}_ has started a stake unlock.  Stakes will unlock in {} (at block _{}_)'.format(
-                                name, util.friendly_time((req_height - netheight) * AVERAGE_BLOCK_SECONDS), req_height)):
-                            sn.update(unlock_notified=True, requested_unlock_height=req_height)
+                        notify(sn, prefix+'📆 💔 Service node _{}_ has started a stake unlock.  Stakes will unlock in {} (at block _{}_)'.format(
+                                name, util.friendly_time((req_height - netheight) * AVERAGE_BLOCK_SECONDS), req_height),
+                                on_sent=partial(sn.update, unlock_notified=True, requested_unlock_height=req_height))
 
 
                 snver = sn.version()
                 if snver and any(snver):
                     if config.WARN_VERSION_MSG and config.WARN_VERSION_LESS_THAN and snver < config.WARN_VERSION_LESS_THAN:
                         if not sn['notified_obsolete'] or sn['notified_obsolete'] + 24*60*60 <= now:
-                            if notify(sn, prefix+'⚠ *WARNING:* Service node _{}_ is running *v{}*\n{}\nIf not upgraded before the fork this service node will deregister!'.format(
-                                    name, sn.version_str(), config.WARN_VERSION_MSG)):
-                                sn.update(notified_obsolete=now)
+                            notify(sn, prefix+'⚠ *WARNING:* Service node _{}_ is running *v{}*\n{}\nIf not upgraded before the fork this service node will deregister!'.format(
+                                    name, sn.version_str(), config.WARN_VERSION_MSG),
+                                    on_sent=partial(sn.update, notified_obsolete=now))
                     elif sn['notified_obsolete']:
-                        if notify(sn, prefix+'💖 Service node _{}_ is now running *v{}*.  Thanks for upgrading!'.format(name, ServiceNode.to_version_string(snver))):
-                            sn.update(notified_obsolete=None)
+                        notify(sn, prefix+'💖 Service node _{}_ is now running *v{}*.  Thanks for upgrading!'.format(name, ServiceNode.to_version_string(snver)),
+                                on_sent=partial(sn.update, notified_obsolete=None))
 
-                    update_lv = False
                     if sn['last_version'] and sn['last_version'] > [0, 0, 0]:
                         msg = None
                         if snver > sn['last_version']:
@@ -257,12 +307,10 @@ def loki_updater():
                         elif [0, 0, 0] < snver < sn['last_version']:
                             msg = prefix+'💔 Service node _{}_ *downgraded* to *v{}* (from *v{}*)!'
 
-                        if msg and notify(sn, msg.format(name, ServiceNode.to_version_string(snver), ServiceNode.to_version_string(sn['last_version']))):
-                            update_lv = True
+                        if msg:
+                            notify(sn, msg.format(name, ServiceNode.to_version_string(snver), ServiceNode.to_version_string(sn['last_version'])),
+                                    on_sent=partial(sn.update, last_version=snver))
                     else:
-                        update_lv = True
-
-                    if update_lv:
                         sn.update(last_version=snver)
 
 
@@ -275,9 +323,9 @@ def loki_updater():
                         notify_time = next((int(t*3600) for t in (config.TESTNET_EXPIRY_THRESHOLDS if sn.testnet else config.EXPIRY_THRESHOLDS) if expires_in <= t*3600), None)
                         if notify_time and (not sn['expiry_notified'] or sn['expiry_notified'] > notify_time):
                             hformat = '{:.0f}' if expires_in >= 7200 else '{:.1f}'
-                            if notify(sn, prefix+('⏱ Service node _{}_ registration expires in about '+hformat+' hour{} (block _{}_)').format(
-                                    name, expires_in/3600, '' if expires_in == 3600 else 's', expires_at)):
-                                sn.update(expiry_notified=notify_time)
+                            notify(sn, prefix+('⏱ Service node _{}_ registration expires in about '+hformat+' hour{} (block _{}_)').format(
+                                    name, expires_in/3600, '' if expires_in == 3600 else 's', expires_at),
+                                    on_sent=partial(sn.update, expiry_notified=notify_time))
                         elif notify_time is None and sn['expiry_notified']:
                             sn.update(expiry_notified=None)
 
@@ -315,7 +363,13 @@ def loki_updater():
             print("An exception occured during updating/notifications: {}".format(e))
             import sys
             traceback.print_exc(file=sys.stdout)
-            continue
+
+        try:
+            flush_notifications()
+        except Exception as e:
+            print("An exception occured while sending notifications: {}".format(e))
+            import sys
+            traceback.print_exc(file=sys.stdout)
 
 
 loki_thread = None
