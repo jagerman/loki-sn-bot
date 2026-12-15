@@ -717,5 +717,13 @@ class TelegramNetwork(Network):
                     ]])
                 }
 
+    def batch_update_extra(self):
+        return {
+                'reply_markup': InlineKeyboardMarkup([[
+                    InlineKeyboardButton('Service node(s)', callback_data='sns'),
+                    InlineKeyboardButton('<< Main menu', callback_data='main')
+                    ]])
+                }
+
     def ready(self):
         return self.app.running
